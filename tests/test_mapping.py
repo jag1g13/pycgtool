@@ -1,6 +1,7 @@
 import filecmp
 import os
 import pathlib
+import tempfile
 import unittest
 
 import numpy as np
@@ -38,6 +39,59 @@ class BeadMapTest(unittest.TestCase):
         np.testing.assert_allclose(
             np.array([12, 1, 1]) / 14, bead.weights_dict["mass"], rtol=0.01
         )  # Account for 1% error in approximate masses
+
+    def test_beadmap_guess_masses_biomolecule(self):
+        """Test that biomolecule atoms are guessed from the first letter of their name.
+
+        Regression test for issue #63: CA must be read as carbon, not calcium.
+        """
+        bead = BeadMap("BEAD", 1, atoms=["N", "H", "CA", "HA", "C", "O"])
+        bead.guess_atom_masses()
+
+        self.assertAlmostEqual(56.044, bead.mass, delta=0.01)
+
+    def test_beadmap_guess_masses_ion_single_atom(self):
+        """Test that single-atom beads use the full element symbol (ions/metals)."""
+        bead = BeadMap("ION", 1, atoms=["NA"])
+        bead.guess_atom_masses()
+
+        # Sodium (22.99), not nitrogen (14.01)
+        self.assertAlmostEqual(22.99, bead.mass, delta=0.01)
+
+    def test_beadmap_guess_masses_ambiguous_warning(self):
+        """Test that an atom name readable as two elements reports one warning."""
+        bead = BeadMap("BEAD", 1, atoms=["CA", "CB"])
+        warnings = bead.guess_atom_masses()
+
+        # Only CA is ambiguous (carbon or calcium); CB is unambiguous
+        self.assertEqual(1, len(warnings))
+        self.assertIn("'CA'", warnings[0])
+        self.assertIn("element C,", warnings[0])  # picked the first letter
+        self.assertIn("element Ca", warnings[0])  # two-letter alternative noted
+
+    def test_beadmap_guess_masses_unambiguous_no_warning(self):
+        """Test that unambiguous atom names report no warnings."""
+        bead = BeadMap("BEAD", 1, atoms=["CB", "H1"])
+        warnings = bead.guess_atom_masses()
+
+        self.assertEqual([], warnings)
+
+    def test_beadmap_guess_masses_two_letter_fallback(self):
+        """Test that an atom whose first letter is no element falls back to two letters."""
+        bead = BeadMap("BEAD", 1, atoms=["ZN", "CA"])
+        bead.guess_atom_masses()
+
+        # Zinc (65.41) + carbon (12.01)
+        self.assertAlmostEqual(77.42, bead.mass, delta=0.01)
+
+    def test_beadmap_guess_masses_unresolvable_atom(self):
+        """Test that an atom name matching no element raises an error."""
+        bead = BeadMap("BEAD", 1, atoms=["Q1", "Q2"])
+
+        with self.assertRaises(RuntimeError) as ctx:
+            bead.guess_atom_masses()
+
+        self.assertIn("could not be automatically assigned", str(ctx.exception))
 
 
 class MappingTest(unittest.TestCase):
@@ -216,6 +270,33 @@ class MappingTest(unittest.TestCase):
             cg_frame.residue(0).atom(2).coords,
             rtol=0.01,
         )
+
+    def test_guess_masses_warns_without_itp(self):
+        """Test that guessing masses without an --itp file warns the user."""
+        options = DummyOptions()
+        options.map_center = "mass"
+
+        with self.assertLogs("pycgtool.mapping", level="WARNING") as logs:
+            Mapping(self.data_dir.joinpath("two.map"), options)
+
+        self.assertTrue(
+            any("guessed from atom names" in message for message in logs.output)
+        )
+
+    def test_guess_masses_ambiguous_warning_deduplicated(self):
+        """Test that an ambiguous-atom warning is logged once even if the atom repeats."""
+        options = DummyOptions()
+        options.map_center = "mass"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            map_path = pathlib.Path(tmp).joinpath("ambiguity.map")
+            map_path.write_text("[TEST]\nB1 T CA CB\nB2 T CA CB\n")
+
+            with self.assertLogs("pycgtool.mapping", level="WARNING") as logs:
+                Mapping(map_path, options)
+
+        ca_warnings = [message for message in logs.output if "'CA'" in message]
+        self.assertEqual(1, len(ca_warnings))
 
     def test_mapping_weights_first(self):
         frame = Frame(self.data_dir.joinpath("two.gro"))
