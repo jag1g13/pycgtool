@@ -74,25 +74,56 @@ class BeadMap:
     def __getitem__(self, item):
         return self.atoms[item]
 
-    def guess_atom_masses(self) -> None:
-        """Guess masses for the atoms inside this bead."""
+    def guess_atom_masses(self) -> typing.List[str]:
+        """Guess masses for the atoms inside this bead.
+
+        Returns a list of warning messages, one for each atom whose name is
+        ambiguous between two possible element symbols.
+        """
         mass_array = np.zeros(len(self.atoms), dtype=np.float32)
+        warnings: typing.List[str] = []
+
+        # A single-atom bead is treated as an ion or metal, where the atom name
+        # is the element symbol (e.g. "NA" -> sodium). In a multi-atom bead the
+        # first letter of the name is the element (e.g. "CA" -> carbon, C-alpha).
+        single_atom = len(self.atoms) == 1
 
         for i, atom in enumerate(self.atoms):
-            try:
-                mass = mdtraj.element.Element.getBySymbol(atom[:2]).mass
+            if single_atom:
+                preferred, alternative = atom[:2], atom[0]
+                reason = "single-atom bead, treated as an ion or metal"
+            else:
+                preferred, alternative = atom[0], atom[:2]
+                reason = "multi-atom bead, first letter is the element"
 
-            except KeyError:
-                try:
-                    mass = mdtraj.element.Element.getBySymbol(atom[0]).mass
+            preferred_elem = self._get_element(preferred)
+            alternative_elem = self._get_element(alternative)
 
-                except KeyError:
-                    raise RuntimeError(
-                        f"Mass of atom {atom} could not be automatically assigned, "
-                        "map_center=mass is not available."
-                    )
+            if preferred_elem is not None:
+                chosen = preferred_elem
 
-            mass_array[i] = mass
+            elif alternative_elem is not None:
+                chosen = alternative_elem
+
+            else:
+                raise RuntimeError(
+                    f"Mass of atom {atom} could not be automatically assigned, "
+                    "map_center=mass is not available."
+                )
+
+            mass_array[i] = chosen.mass
+
+            if (
+                preferred_elem is not None
+                and alternative_elem is not None
+                and preferred_elem.symbol != alternative_elem.symbol
+            ):
+                warnings.append(
+                    f"Atom {atom!r} was assigned the mass of element "
+                    f"{preferred_elem.symbol}, but its name could also be read as "
+                    f"element {alternative_elem.symbol} ({reason}). Verify the "
+                    "guessed mass or provide an --itp file."
+                )
 
         self.mass = sum(mass_array)
 
@@ -104,6 +135,17 @@ class BeadMap:
 
         mass_array /= self.mass
         self.weights_dict["mass"] = mass_array
+
+        return warnings
+
+    @staticmethod
+    def _get_element(symbol: str):
+        """Return the mdtraj element for a symbol, or None if it is not an element."""
+        try:
+            return mdtraj.element.Element.getBySymbol(symbol)
+
+        except KeyError:
+            return None
 
 
 class VirtualMap(BeadMap):
@@ -121,9 +163,9 @@ class VirtualMap(BeadMap):
         self.gromacs_type_id_dict = {"geom": 1, "mass": 2}
         self.gromacs_type_id = self.gromacs_type_id_dict["geom"]
 
-    def guess_atom_masses(self) -> None:
+    def guess_atom_masses(self) -> typing.List[str]:
         """Virtual beads should not define atom masses."""
-        return
+        return []
 
 
 class Mapping:
@@ -333,10 +375,20 @@ class Mapping:
 
     def _guess_atom_masses(self) -> None:
         """Guess atom masses from their names."""
+        logger.warning(
+            "Atom masses are being guessed from atom names because no --itp "
+            "file was provided. Guessed masses may be incorrect - provide an "
+            "--itp file to be sure."
+        )
+
+        seen_warnings: typing.Set[str] = set()
         for mol_mapping in self._mappings.values():
             for bead in mol_mapping:
                 if not bead.mass:
-                    bead.guess_atom_masses()
+                    for message in bead.guess_atom_masses():
+                        if message not in seen_warnings:
+                            seen_warnings.add(message)
+                            logger.warning(message)
 
             # Set virtual bead masses
             # Do this afterwards as it depends on real atom masses

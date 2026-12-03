@@ -51,7 +51,10 @@ The `pycgtool --help` command also shows all arguments together with usage infor
 ## Mapping Options
 
 `--map-center`
-: Mapping method: `geom`, `mass`, or `first` (default: `geom`)
+: Mapping method: `geom`, `mass`, or `first` (default: `geom`). When `mass`
+  is used and no `--itp` is given, masses are guessed from atom names (first
+  letter for multi-atom beads, full symbol for single-atom beads) and a
+  warning is issued - provide `--itp` for exact masses
 
 `--virtual-map-center`
 : Virtual site mapping method: `geom` or `mass` (default: `geom`)
